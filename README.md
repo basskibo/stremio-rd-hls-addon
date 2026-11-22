@@ -57,4 +57,17 @@ X264_PRESET=ultrafast
 
 Ako ćeš često gledati HEVC, bolje je da server ostane na ovom PC-u (ili bilo kom x86 mini PC-u).
 
+## Windows (.exe, pokreće se sam uz računar)
+
+```bash
+bash windows/build.sh     # na Linuxu; pravi dist/ipad-hls-windows.zip (exe + ffmpeg)
+```
+
+Na Windowsu: raspakuj (npr. u `C:\ipad-hls`) i pokreni `install.cmd`. Traži RD token, otvara port 3000
+u firewall-u samo za kućnu mrežu, pokreće server bez prozora i podešava pokretanje uz Windows.
+Log je u `server.log`; `stop.cmd` / `uninstall.cmd` za gašenje. Detalji su u `windows/CITAJ-ME.txt`.
+
+**Grafička kartica:** `HW_ENCODER=auto` (podrazumevano) pri startu proba NVIDIA (nvenc), Intel (qsv),
+AMD (amf) i na Linuxu VAAPI, i koristi prvi koji radi; inače libx264. Izabrani enkoder piše u logu.
+
 Stara (WebTorrent/Stremio-in-app) verzija je u `legacy/` (`npm run legacy`).

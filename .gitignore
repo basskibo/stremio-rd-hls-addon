@@ -4,3 +4,4 @@ logs
 epData.json
 .env
 data
+dist

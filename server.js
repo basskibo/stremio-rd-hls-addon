@@ -17,7 +17,13 @@ import crypto from 'node:crypto';
 import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const ROOT = path.dirname(fileURLToPath(import.meta.url));
+// U Windows .exe (Node SEA) fajlovi (public/, .env, ffmpeg.exe) stoje pored exe-a.
+const ROOT = process.env.IPAD_HLS_SEA
+  ? path.dirname(process.execPath)
+  : path.dirname(fileURLToPath(import.meta.url));
+try {
+  process.loadEnvFile(path.join(ROOT, '.env'));
+} catch {}
 const HLS_DIR = path.join(ROOT, 'hls');
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, 'data');
@@ -35,11 +41,25 @@ const TORRENTIO_OPTS =
 const MAX_SIZE_GB = Number(process.env.MAX_SIZE_GB) || 1.5;
 /** Na slabom hardveru (Raspberry Pi) H.264 izvori idu prvi — samo se kopiraju, bez transkodiranja. */
 const PREFER_H264 = process.env.PREFER_H264 === '1';
+/** Raspberry Pi 3 ne stiže da transkodira HEVC/10-bit — takvi izvori se ne prikazuju. */
+const HIDE_HEVC = process.env.HIDE_HEVC === '1';
+const HEVC_RE = /x265|hevc|h\.?265|10.?bit|hi10/i;
 const AUDIO_LANGS = langList(process.env.AUDIO_LANG || 'jpn,ja,jp');
 const SUB_LANGS = langList(process.env.SUB_LANG || 'eng,en');
 const MAX_HEIGHT = Number(process.env.MAX_HEIGHT) || 1080;
 const X264_PRESET = process.env.X264_PRESET || 'veryfast';
+/**
+ * Dužina segmenta. Bez -hls_init_time: uz event playlistu ffmpeg ga nikad ne „završi”, pa su svi
+ * segmenti seckani na 1 s, a uz kopiranje videa i na 0,1–0,5 s — od toga iPad zastane i ne kreće dalje.
+ */
 const SEG_SEC = 4;
+/** auto = proba nvenc/qsv/amf/vaapi pa libx264; može i tačno ime (nvenc…) ili x264. */
+const HW_ENCODER = (process.env.HW_ENCODER || 'auto').toLowerCase();
+const VAAPI_DEVICE = process.env.VAAPI_DEVICE || '/dev/dri/renderD128';
+const EXE = process.platform === 'win32' ? '.exe' : '';
+const localBin = (name) => (fs.existsSync(path.join(ROOT, name + EXE)) ? path.join(ROOT, name + EXE) : name);
+const FFMPEG = process.env.FFMPEG_PATH || localBin('ffmpeg');
+const FFPROBE = process.env.FFPROBE_PATH || localBin('ffprobe');
 
 const KITSU = 'https://anime-kitsu.strem.fun';
 const CINEMETA = 'https://v3-cinemeta.strem.io';
@@ -52,12 +72,17 @@ function langList(s) {
   return s.split(/[,\s]+/).filter(Boolean).map((x) => x.toLowerCase());
 }
 function lanIp() {
-  for (const list of Object.values(os.networkInterfaces())) {
+  // Windows ima gomilu virtuelnih mreža (WSL, Hyper-V, VirtualBox…) — kućni LAN ide prvi.
+  const virt = /virtual|vethernet|wsl|hyper-v|vmware|vbox|docker|br-|tailscale|zerotier|loopback/i;
+  const all = [];
+  for (const [name, list] of Object.entries(os.networkInterfaces())) {
     for (const a of list || []) {
-      if (a.family === 'IPv4' && !a.internal) return a.address;
+      if (a.family === 'IPv4' && !a.internal) all.push({ name, ip: a.address });
     }
   }
-  return '127.0.0.1';
+  const rank = (x) => (virt.test(x.name) ? 2 : 0) + (/^(192\.168|10)\./.test(x.ip) ? 0 : 1);
+  all.sort((a, b) => rank(a) - rank(b));
+  return all.length ? all[0].ip : '127.0.0.1';
 }
 function log(...args) {
   console.log(new Date().toISOString().slice(11, 19), ...args);
@@ -128,6 +153,46 @@ function rawMeta(type, id) {
   return cached(`meta:${type}:${id}`, 6 * 3600_000, async () => (await getJson(`${base}/meta/${type}/${encodeURIComponent(id)}.json`)).meta);
 }
 
+/**
+ * Sličice epizoda sa TVmaze-a, po datumu emitovanja: { 'YYYY-MM-DD': [url, ...] }.
+ * Cinemeta/Kitsu daju metahub linkove koji za duge serije (One Piece) uglavnom vraćaju 404.
+ */
+function tvmazeThumbs(imdb) {
+  return cached(`tvmaze:${imdb}`, 24 * 3600_000, async () => {
+    try {
+      const show = await withTimeout(getJson(`https://api.tvmaze.com/lookup/shows?imdb=${imdb}`), 6000);
+      const eps = await withTimeout(getJson(`https://api.tvmaze.com/shows/${show.id}/episodes`), 6000);
+      const byDate = {};
+      for (const e of eps) {
+        if (e.airdate) (byDate[e.airdate] = byDate[e.airdate] || []).push(e.image ? e.image.medium : '');
+      }
+      return byDate;
+    } catch (e) {
+      log('TVmaze sličice:', imdb, e.message);
+      return {};
+    }
+  });
+}
+
+const shiftDay = (d, n) => new Date(Date.parse(d) + n * 864e5).toISOString().slice(0, 10);
+
+/** Dodeli TVmaze sličicu svakoj epizodi istog datuma (±1 dan zbog vremenskih zona), redom. */
+function applyTvmazeThumbs(videos, byDate) {
+  const used = {};
+  for (const v of videos) {
+    if (!v.season || !v.released) continue; // specijali se ne poklapaju pouzdano
+    for (const d of [v.released, shiftDay(v.released, 1), shiftDay(v.released, -1)]) {
+      const list = byDate[d];
+      const i = used[d] || 0;
+      if (list && i < list.length) {
+        used[d] = i + 1;
+        if (list[i]) v.thumb = list[i];
+        break;
+      }
+    }
+  }
+}
+
 async function meta(type, id) {
   const m = await rawMeta(type, id);
   const videos = (m.videos || [])
@@ -140,6 +205,8 @@ async function meta(type, id) {
       thumb: v.thumbnail || '',
     }))
     .sort((a, b) => a.season - b.season || a.episode - b.episode);
+  const imdb = m.imdb_id || (String(m.id).startsWith('tt') ? m.id : '') || ((m.videos || [])[0] || {}).imdb_id;
+  if (imdb && videos.length > 1) applyTvmazeThumbs(videos, await tvmazeThumbs(imdb));
   return {
     id: m.id,
     type: m.type,
@@ -240,6 +307,7 @@ async function findSources(type, id) {
   const data = await getJson(`${TORRENTIO}/${opts}/stream/${torType}/${encodeURIComponent(id)}.json`);
   const out = [];
   let tooBig = 0;
+  let hevcHidden = 0;
   (data.streams || []).forEach((s, order) => {
     if (!s.url) return;
     const name = String(s.name || '');
@@ -250,6 +318,10 @@ async function findSources(type, id) {
     const gb = sizeGb(size);
     if (gb != null && gb > MAX_SIZE_GB) {
       tooBig += 1;
+      return;
+    }
+    if (HIDE_HEVC && HEVC_RE.test(title)) {
+      hevcHidden += 1;
       return;
     }
     const file = (s.behaviorHints && s.behaviorHints.filename) || lines[lines.length > 1 ? 1 : 0] || '';
@@ -264,7 +336,7 @@ async function findSources(type, id) {
       // Torrentio: naslov / fajl / 👤 💾 ⚙️ / zastavice jezika.
       langs: lines.slice(lines.indexOf(info) + 1).join(' ').trim(),
       subsHint: subsHint(title),
-      h264: /\b(x264|h\.?264|avc)\b/i.test(title) && !/x265|hevc|h\.?265|10.?bit|hi10/i.test(title),
+      h264: /\b(x264|h\.?264|avc)\b/i.test(title) && !HEVC_RE.test(title),
       order,
     };
     sourcesByKey.set(src.key, { url: s.url, label: file || src.release, type, id });
@@ -280,7 +352,7 @@ async function findSources(type, id) {
       h264First(a, b) ||
       a.order - b.order
   );
-  return { maxSizeGb: MAX_SIZE_GB, tooBig, sources: out.slice(0, 25) };
+  return { maxSizeGb: MAX_SIZE_GB, tooBig, hevcHidden, sources: out.slice(0, 25) };
 }
 
 /** Torrentio /resolve vraća 302 ka RD linku; ako RD još skida, vraća video-placeholder. */
@@ -309,9 +381,9 @@ async function resolveDirectUrl(url) {
 function ffprobe(url) {
   return new Promise((resolve, reject) => {
     execFile(
-      'ffprobe',
-      ['-v', 'error', '-print_format', 'json', '-show_streams', '-show_format', url],
-      { timeout: 90_000, maxBuffer: 20 * 1024 * 1024 },
+      FFPROBE,
+      ['-v', 'error', '-print_format', 'json', '-show_streams', '-show_format', '-show_chapters', url],
+      { timeout: 90_000, maxBuffer: 20 * 1024 * 1024, windowsHide: true },
       (err, stdout, stderr) => {
         if (err) return reject(new Error(`ffprobe: ${(stderr || err.message).trim().slice(-300)}`));
         resolve(JSON.parse(stdout));
@@ -515,8 +587,164 @@ function loadExternalCues(url) {
 }
 
 // ---------------------------------------------------------------------------
+// Preskakanje uvoda / rezimea, odjavna špica (za „sledeća epizoda”)
+// ---------------------------------------------------------------------------
+
+/** Iz poglavlja fajla (BD/fansub izdanja ih često imaju): [{ type: op|ed|recap, start, end }]. */
+function chapterSkips(probe, fmtStart) {
+  const out = [];
+  for (const c of probe.chapters || []) {
+    const title = String((c.tags && (c.tags.title || c.tags.TITLE)) || '').trim();
+    const start = Number(c.start_time) - fmtStart;
+    const end = Number(c.end_time) - fmtStart;
+    const len = end - start;
+    let type = '';
+    if (/^(op|opening|intro|op ?\d|opening ?(song|theme)?|theme song)$/i.test(title)) type = 'op';
+    else if (/^(ed|ending|credits|end credits|outro|ed ?\d|ending ?(song|theme)?)$/i.test(title)) type = 'ed';
+    else if (/^(recap|previously|summary)$/i.test(title)) type = 'recap';
+    if (type && len >= 10 && len <= 200 && !out.some((x) => x.type === type)) out.push({ type, start, end });
+  }
+  return out;
+}
+
+/** MAL id za Kitsu / IMDb id (preko kitsu.app mapiranja, odnosno arm.haglund.dev). */
+function malId(kind, id) {
+  return cached(`mal:${kind}:${id}`, 7 * 24 * 3600_000, async () => {
+    try {
+      if (kind === 'kitsu') {
+        const d = await withTimeout(getJson(`https://kitsu.app/api/edge/anime/${id}/mappings?filter[externalSite]=myanimelist/anime`), 6000);
+        return Number(((d.data || [])[0] || { attributes: {} }).attributes.externalId) || 0;
+      }
+      const list = await withTimeout(getJson(`https://arm.haglund.dev/api/v2/imdb?id=${id}`), 6000);
+      const mals = [...new Set((list || []).map((x) => x.myanimelist).filter(Boolean))];
+      return mals.length === 1 ? mals[0] : 0; // više MAL unosa (sezone) → ne znamo koji je
+    } catch {
+      return 0;
+    }
+  });
+}
+
+/** OP/ED/rezime vremena sa AniSkip-a (zajednička baza za anime). */
+async function aniSkips(type, videoId, duration) {
+  try {
+    const p = String(videoId || '').split(':');
+    let mal = 0;
+    let ep = 0;
+    if (p[0] === 'kitsu') {
+      mal = await malId('kitsu', p[1]);
+      ep = Number(p[2]) || 1;
+    } else if (/^tt\d+$/.test(p[0])) {
+      mal = await malId('imdb', p[0]);
+      if (type !== 'movie' && p.length === 3) {
+        // IMDb sezona/epizoda → redni broj epizode (MAL broji sve sezone redom).
+        const m = await rawMeta('series', p[0]);
+        const eps = (m.videos || []).filter((v) => Number(v.season) > 0)
+          .sort((a, b) => a.season - b.season || (a.episode || a.number) - (b.episode || b.number));
+        ep = eps.findIndex((v) => v.id === videoId) + 1;
+      } else ep = 1;
+    }
+    if (!mal || !ep) return [];
+    const types = ['op', 'ed', 'recap', 'mixed-op', 'mixed-ed'].map((t) => `types=${t}`).join('&');
+    const d = await cached(`aniskip:${mal}:${ep}:${Math.round(duration)}`, 24 * 3600_000, () =>
+      withTimeout(getJson(`https://api.aniskip.com/v2/skip-times/${mal}/${ep}?${types}&episodeLength=${Math.round(duration) || 0}`), 6000)
+        .catch(() => ({ results: [] }))
+    );
+    const out = [];
+    for (const r of d.results || []) {
+      const t = r.skipType.replace('mixed-', '');
+      if (!out.some((x) => x.type === t)) out.push({ type: t, start: r.interval.startTime, end: r.interval.endTime });
+    }
+    return out;
+  } catch (e) {
+    log('AniSkip:', e.message);
+    return [];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Sledeća epizoda
+// ---------------------------------------------------------------------------
+
+/** Ime grupe izdanja: „[SubsPlease] …” ili „…-GROUP.mkv”. */
+function releaseGroup(name) {
+  const s = String(name || '');
+  const m = s.match(/^\[([^\]]+)\]/) || s.match(/-([A-Za-z0-9]+)(?:\.\w{2,4})?$/);
+  return m ? m[1].toLowerCase() : '';
+}
+
+/**
+ * Izvor za sledeću epizodu: keširan na RD-u, po mogućstvu iste grupe kao trenutni (isti
+ * titlovi/kvalitet). Odmah se priprema (RD link + probe) da bi prelazak bio trenutan.
+ */
+async function nextSource(type, id, prevLabel) {
+  const { sources } = await findSources(type, id);
+  const ready = sources.filter((s) => s.cached);
+  if (!ready.length) return { key: '' };
+  const group = releaseGroup(prevLabel);
+  const pick = (group && ready.find((s) => releaseGroup(s.file) === group || releaseGroup(s.release) === group)) || ready[0];
+  prepareSource(pick.key).catch(() => {});
+  return { key: pick.key, label: pick.file || pick.release };
+}
+
+// ---------------------------------------------------------------------------
+// H.264 enkoder: hardverski (GPU) ako postoji, inače libx264
+// ---------------------------------------------------------------------------
+
+/** pre = pre ulaza, fmt = kraj filtera (format slike koji enkoder prima), args = enkoder. */
+const ENCODERS = {
+  nvenc: {
+    fmt: 'format=yuv420p',
+    args: ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '23', '-forced-idr', '1', '-profile:v', 'high', '-level', '4.1', '-maxrate', '8M', '-bufsize', '16M'],
+  },
+  qsv: {
+    fmt: 'format=nv12',
+    args: ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '23', '-profile:v', 'high', '-level', '41'],
+  },
+  amf: {
+    fmt: 'format=nv12',
+    args: ['-c:v', 'h264_amf', '-usage', 'transcoding', '-quality', 'speed', '-rc', 'vbr_peak', '-b:v', '5M', '-maxrate', '8M', '-profile:v', 'high', '-level', '4.1'],
+  },
+  vaapi: {
+    pre: ['-vaapi_device', VAAPI_DEVICE],
+    fmt: 'format=nv12,hwupload',
+    args: ['-c:v', 'h264_vaapi', '-qp', '23', '-profile:v', 'high', '-level', '4.1'],
+  },
+  x264: {
+    fmt: 'format=yuv420p',
+    args: ['-c:v', 'libx264', '-preset', X264_PRESET, '-crf', '21', '-profile:v', 'high', '-level', '4.1', '-maxrate', '8M', '-bufsize', '16M'],
+  },
+};
+
+/** Kratka proba: da li ovaj enkoder stvarno radi na ovoj mašini (drajver, GPU). */
+function encoderWorks(name) {
+  const e = ENCODERS[name];
+  const args = ['-hide_banner', '-loglevel', 'error', ...(e.pre || []), '-f', 'lavfi', '-i', 'testsrc=d=1:r=24:s=640x360',
+    '-vf', e.fmt, ...e.args, '-frames:v', '10', '-f', 'null', '-'];
+  return new Promise((resolve) => execFile(FFMPEG, args, { timeout: 20_000, windowsHide: true }, (err) => resolve(!err)));
+}
+
+let encoder = 'x264';
+const encoderReady = (async () => {
+  const candidates =
+    HW_ENCODER === 'auto'
+      ? ['nvenc', 'qsv', 'amf', ...(process.platform === 'linux' ? ['vaapi'] : [])]
+      : ENCODERS[HW_ENCODER] && HW_ENCODER !== 'x264' ? [HW_ENCODER] : [];
+  for (const name of candidates) {
+    if (await encoderWorks(name)) {
+      encoder = name;
+      break;
+    }
+  }
+  log(`Video enkoder: ${encoder === 'x264' ? `libx264 (${X264_PRESET})` : encoder}`);
+})();
+
+// ---------------------------------------------------------------------------
 // ffmpeg posao (samo jedan istovremeno — kućna upotreba)
 // ---------------------------------------------------------------------------
+
+/** key → { input, probe, until }: premotavanje i promena zvuka ne čekaju ponovo RD i ffprobe. */
+const probeCache = new Map();
+const PROBE_TTL = 2 * 3600_000;
 
 let job = null;
 
@@ -551,28 +779,52 @@ function startJob(key, startSec, audioIndex) {
     audioIndex: -1,
     embedded: [],
     external: null,
+    skips: [],
     error: null,
     proc: null,
     tail: [],
+    t0: Date.now(),
   };
   job = j;
   j.externalPromise = externalSubs(source.type, source.id).then((list) => (j.external = list));
-  runJob(j, source.url, audioIndex).catch((e) => failJob(j, e));
+  runJob(j, audioIndex).catch((e) => failJob(j, e));
   return j;
 }
 
 function failJob(j, e) {
   j.error = e.message || String(e);
   j.state = 'error';
+  probeCache.delete(j.key); // možda je RD link istekao — sledeći put ispočetka
   log('GREŠKA:', j.error);
 }
 
-async function runJob(j, sourceUrl, audioIndex) {
+/**
+ * RD link + ffprobe za izvor, zapamćeno 2 h. Isti posao deli start videa i priprema
+ * sledeće epizode, pa sledeća kreće bez čekanja.
+ */
+function prepareSource(key) {
+  const hit = probeCache.get(key);
+  if (hit && hit.until > Date.now()) return hit.promise;
+  const source = sourcesByKey.get(key);
+  if (!source) return Promise.reject(new Error('Nepoznat izvor'));
+  const t0 = Date.now();
+  const promise = (async () => {
+    const input = await resolveDirectUrl(source.url);
+    const probe = await ffprobe(input);
+    log(`Resolve + probe: ${((Date.now() - t0) / 1000).toFixed(1)}s — ${source.label}`);
+    return { input, probe };
+  })();
+  probeCache.set(key, { promise, until: Date.now() + PROBE_TTL });
+  promise.catch(() => probeCache.get(key) && probeCache.get(key).promise === promise && probeCache.delete(key));
+  if (probeCache.size > 50) probeCache.delete(probeCache.keys().next().value);
+  return promise;
+}
+
+async function runJob(j, audioIndex) {
   log('Start:', j.label, j.startSec ? `od ${j.startSec}s` : '');
-  const input = await resolveDirectUrl(sourceUrl);
+  const { input, probe } = await prepareSource(j.key);
   if (job !== j) return;
-  j.state = 'probe';
-  const probe = await ffprobe(input);
+  await encoderReady;
   if (job !== j) return;
   const t = pickTracks(probe, audioIndex);
   const v = t.video;
@@ -593,15 +845,27 @@ async function runJob(j, sourceUrl, audioIndex) {
     file: path.join(j.dir, `sub_${s.index}.ass`),
   }));
   j.info = {
-    video: `${v.codec_name} ${v.width}x${v.height} ${v.pix_fmt || ''} → ${copyVideo ? 'kopija' : 'H.264'}`,
+    video: `${v.codec_name} ${v.width}x${v.height} ${v.pix_fmt || ''} → ${copyVideo ? 'kopija' : `H.264 (${encoder})`}`,
     audio: t.audio ? trackLabel(t.audio) : 'nema',
     burned: t.burnSub ? trackLabel(t.burnSub) : '',
     duration: Number(probe.format && probe.format.duration) || 0,
   };
   j.fmtStart = Number(probe.format && probe.format.start_time) || 0;
+  j.skips = chapterSkips(probe, j.fmtStart);
+  aniSkips(j.videoType, j.videoId, j.info.duration).then((list) => {
+    // Poglavlja iz fajla su tačnija; AniSkip dopunjuje samo ono što fali.
+    const have = new Set(j.skips.map((x) => x.type));
+    j.skips = j.skips.concat(list.filter((x) => !have.has(x.type)));
+  });
   log('Trake:', JSON.stringify(j.info), `ugrađenih titlova: ${j.embedded.length}`);
+  spawnEncode(j, input, t, copyVideo, encoder);
+}
 
+function spawnEncode(j, input, t, copyVideo, enc) {
+  const v = t.video;
+  const e = ENCODERS[enc];
   const args = ['-hide_banner', '-loglevel', 'warning', '-nostdin'];
+  if (!copyVideo && e.pre) args.push(...e.pre);
   if (/^https?:/.test(input)) {
     args.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_on_network_error', '1', '-reconnect_delay_max', '10');
   }
@@ -610,7 +874,7 @@ async function runJob(j, sourceUrl, audioIndex) {
   args.push('-copyts', '-i', input);
 
   // Izlaz 1: HLS (video + audio).
-  const scale = `scale=-2:'min(${MAX_HEIGHT},ih)',format=yuv420p`;
+  const scale = `scale=-2:'min(${MAX_HEIGHT},ih)',${e.fmt}`;
   if (t.burnSub) {
     args.push('-filter_complex', `[0:${v.index}][0:${t.burnSub.index}]overlay,${scale}[v]`, '-map', '[v]');
   } else {
@@ -620,11 +884,7 @@ async function runJob(j, sourceUrl, audioIndex) {
   if (copyVideo) {
     args.push('-c:v', 'copy');
   } else {
-    args.push(
-      '-c:v', 'libx264', '-preset', X264_PRESET, '-crf', '21',
-      '-profile:v', 'high', '-level', '4.1', '-maxrate', '8M', '-bufsize', '16M',
-      '-force_key_frames', `expr:gte(t,n_forced*${SEG_SEC})`
-    );
+    args.push(...e.args, '-force_key_frames', `expr:gte(t,n_forced*${SEG_SEC})`);
   }
   if (t.audio) args.push('-map', `0:${t.audio.index}`, '-c:a', 'aac', '-b:a', '160k', '-ac', '2');
   args.push(
@@ -641,7 +901,7 @@ async function runJob(j, sourceUrl, audioIndex) {
   }
 
   j.state = 'encode';
-  const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  const proc = spawn(FFMPEG, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
   j.proc = proc;
   proc.stderr.on('data', (d) => {
     j.tail.push(...String(d).split('\n').filter(Boolean));
@@ -652,6 +912,13 @@ async function runJob(j, sourceUrl, audioIndex) {
     if (code === 0) {
       j.state = 'done';
       log('Gotovo:', j.label);
+    } else if (!signal && !copyVideo && enc !== 'x264' && !fs.existsSync(path.join(j.dir, 'seg_00000.ts'))) {
+      // GPU enkoder ne prihvata ovaj video (npr. drajver) — ostatak sesije ide preko libx264.
+      log(`${enc} nije uspeo (${j.tail.slice(-2).join(' | ')}), prelazim na libx264`);
+      encoder = 'x264';
+      j.tail = [];
+      j.info.video = j.info.video.replace(`(${enc})`, '(x264)');
+      spawnEncode(j, input, t, copyVideo, 'x264');
     } else if (!signal) {
       failJob(j, new Error(`ffmpeg izašao (${code}): ${j.tail.slice(-3).join(' | ')}`));
     }
@@ -666,9 +933,9 @@ function detectOrigin(j) {
   if (j.origin != null || j.originPending) return;
   j.originPending = true;
   execFile(
-    'ffprobe',
+    FFPROBE,
     ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=start_time', '-of', 'csv=p=0', path.join(j.dir, 'seg_00000.ts')],
-    { timeout: 10_000 },
+    { timeout: 10_000, windowsHide: true },
     (err, stdout) => {
       j.originPending = false;
       const pts = parseFloat(stdout);
@@ -687,6 +954,12 @@ function jobStatus(j) {
     }
   } catch {}
   if (segments >= 1) detectOrigin(j);
+  // Dva segmenta (~8 s) da iPad krene bez zastoja.
+  const ready = !j.error && j.origin != null && ((segments >= 2 && encodedSec >= 3) || j.state === 'done');
+  if (ready && !j.readyLogged) {
+    j.readyLogged = true;
+    log(`Spremno za gledanje posle ${((Date.now() - j.t0) / 1000).toFixed(1)}s`);
+  }
   return {
     id: j.id,
     key: j.key,
@@ -701,8 +974,9 @@ function jobStatus(j) {
     startSec: j.startSec,
     encodedSec: Math.round(encodedSec * 10) / 10,
     origin: j.origin == null ? null : j.origin,
-    ready: !j.error && j.origin != null && (segments >= 2 || j.state === 'done'),
+    ready,
     playlist: `/hls/${j.id}/stream.m3u8`,
+    skips: j.skips,
   };
 }
 
@@ -850,6 +1124,10 @@ const server = http.createServer(async (req, res) => {
       const t = Math.max(0, Math.floor(Number(u.searchParams.get('t')) || 0));
       const a = u.searchParams.has('audio') ? Number(u.searchParams.get('audio')) : -1;
       return sendJson(res, jobStatus(startJob(m[1], t, a)));
+    }
+    if (p === '/api/next') {
+      const q = u.searchParams;
+      return sendJson(res, await nextSource(q.get('type') || 'series', q.get('id') || '', q.get('prev') || ''));
     }
     if (p === '/api/status') return sendJson(res, job ? jobStatus(job) : { state: 'idle' });
     if (p === '/api/subs') return job ? sendJson(res, await subsList(job)) : sendJson(res, { error: 'Nema aktivnog videa' }, 404);

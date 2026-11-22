@@ -1,0 +1,21 @@
+iPad HLS za Windows
+===================
+
+1. Raspakuj folder negde gde ce stalno da stoji, npr. C:\ipad-hls
+   (ne u Downloads ako ga cistis, i ne u Program Files).
+2. Dupli klik na install.cmd
+   - otvorice Notepad: upisi RD_TOKEN=... (https://real-debrid.com/apitoken), sacuvaj, zatvori
+   - Windows ce traziti dozvolu za firewall (port 3000 samo za kucnu mrezu) - Da
+   - server krece odmah, bez prozora, i sam se pokrece pri svakom paljenju racunara
+3. Na iPadu u Safariju otvori adresu iz server.log (npr. http://192.168.1.20:3000/)
+
+Ako Windows SmartScreen kaze "Windows protected your PC": More info -> Run anyway
+(exe nije potpisan sertifikatom, zato upozorava).
+
+Ostalo:
+- stop.cmd       zaustavlja server (do sledeceg paljenja racunara ili install.cmd)
+- uninstall.cmd  iskljucuje automatsko pokretanje i brise firewall pravilo
+- server.log     log; ovde se vidi i koji video enkoder je izabran (nvenc/qsv/amf = graficka)
+- .env           podesavanja (posle izmene: stop.cmd pa install.cmd)
+
+Racunar mora biti upaljen (i ne u sleep-u) dok se gleda.

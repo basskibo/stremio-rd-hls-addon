@@ -5,3 +5,5 @@ data
 legacy
 .git
 .env
+dist
+windows

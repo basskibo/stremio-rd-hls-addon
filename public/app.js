@@ -318,7 +318,8 @@
       if (v && v.title) html += '<div class="muted">' + esc(v.title) + '</div>';
       if (metaIfMovie) html += '<div style="margin-top:12px">' + favButton(metaIfMovie) + '</div>';
       html += '<div class="muted" style="margin-top:10px;font-size:14px">⚡ = već je na Real-Debridu (kreće odmah) · samo fajlovi do ' + data.maxSizeGb + ' GB' +
-        (data.tooBig ? ' (' + data.tooBig + ' većih sakriveno)' : '') + '</div>';
+        (data.tooBig ? ' (' + data.tooBig + ' većih sakriveno)' : '') +
+        (data.hevcHidden ? ' · ' + data.hevcHidden + ' HEVC/x265 sakriveno' : '') + '</div>';
       if (!data.sources.length) {
         html += '<div class="msg">Nema izvora do ' + data.maxSizeGb + ' GB.</div>';
       } else {
