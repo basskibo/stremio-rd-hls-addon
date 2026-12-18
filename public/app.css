@@ -112,3 +112,17 @@ img { display: block; }
   .hero .poster { flex-basis: 100px; height: 148px; margin-right: 14px; }
   .hero h1 { font-size: 22px; }
 }
+
+/* Zvuk / titl na izvorima (SUB / DUB / DUAL …) */
+.src .lang { margin-top: 8px; }
+.lchip { display: inline-block; font-size: 13px; font-weight: 700; padding: 3px 9px; border-radius: 6px; margin: 0 6px 4px 0; }
+.l-good { background: rgba(62, 207, 142, 0.18); color: var(--good); }
+.l-blue { background: rgba(90, 160, 255, 0.18); color: #7fb5ff; }
+.l-orange { background: rgba(255, 170, 60, 0.18); color: #ffb454; }
+.l-bad { background: rgba(255, 107, 107, 0.16); color: var(--warn); }
+.l-unknown { background: var(--surface-2); color: var(--muted); }
+.l-check { background: var(--good); color: #0b0b0b; }
+.src .exact { font-size: 13px; color: var(--text); margin-top: 2px; }
+.src .exact.err { color: var(--warn); }
+.src .checking { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.spinner.tiny { width: 12px; height: 12px; border-width: 2px; margin-right: 6px; }

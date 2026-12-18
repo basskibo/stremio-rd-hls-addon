@@ -20,6 +20,7 @@
   };
   var subs = { list: [], sid: '', cues: [], picked: false, gen: 0, timer: null, lastHtml: null, lastTop: null };
   var prefs = load('prefs') || { size: 5, offset: 0 };
+  if (prefs.autoNext == null) prefs.autoNext = true; // kao Netflix: sledeća epizoda sama kreće
   var pollTimer = null;
   var hideTimer = null;
 
@@ -54,7 +55,7 @@
     var q = '?t=' + Math.floor(t || 0) + (audio >= 0 ? '&audio=' + audio : '');
     api('/api/start/' + KEY + q).then(function (s) {
       onStatus(s);
-      pollTimer = setInterval(poll, 1500);
+      pollTimer = setInterval(poll, 300); // često dok se čeka prva slika, posle ređe
     }).catch(function (e) { setWait('Greška: ' + e.message); });
   }
   function poll() {
@@ -87,6 +88,8 @@
     if (s.ready && s.playlist !== st.playlist) {
       st.playlist = s.playlist;
       st.origin = s.origin;
+      clearInterval(pollTimer);
+      pollTimer = setInterval(poll, 1500);
       v.src = s.playlist;
       v.load();
       setWait('');
@@ -143,9 +146,44 @@
   $('fwdBtn30').onclick = function () { seekAbs(absNow() + 30); };
   v.addEventListener('play', function () { $('playBtn').textContent = '❚❚'; $('bigPlay').hidden = true; poke(); });
   v.addEventListener('pause', function () { $('playBtn').textContent = '▶'; showUi(true); });
-  v.addEventListener('waiting', function () { if (st.playlist) setWait('Učitavam…'); });
-  v.addEventListener('playing', function () { setWait(''); });
-  v.addEventListener('ended', function () { if (!$('nextBtn').hidden) showUi(true); });
+  // iOS posle premotavanja često pošalje „waiting”, a „playing” nikad — zato se loader
+  // skida i kad je video spreman (seeked/canplay) ili kad vreme stvarno ide napred.
+  var waitTimer, lastT = -1;
+  function clearLoading(force) {
+    clearTimeout(waitTimer);
+    if ((force || v.paused || v.readyState >= 3) && $('waitText').textContent === 'Učitavam…') setWait('');
+  }
+  v.addEventListener('waiting', function () {
+    clearTimeout(waitTimer);
+    waitTimer = setTimeout(function () {
+      if (st.playlist && !v.paused && v.readyState < 3) setWait('Učitavam…');
+    }, 700);
+  });
+  v.addEventListener('playing', function () { clearTimeout(waitTimer); setWait(''); });
+  ['seeked', 'canplay', 'canplaythrough', 'pause'].forEach(function (ev) {
+    v.addEventListener(ev, function () { clearLoading(false); });
+  });
+  v.addEventListener('timeupdate', function () {
+    if (!v.paused && lastT >= 0 && v.currentTime > lastT) clearLoading(true);
+    lastT = v.currentTime;
+  });
+  // Safari posle greške dekodera/mreže samo stane i play() ne radi ništa — kreni ponovo od tog mesta.
+  var lastErr = 0;
+  v.addEventListener('error', function () {
+    if (!st.playlist || Date.now() - lastErr < 10000) return;
+    lastErr = Date.now();
+    var t = absNow();
+    st.wantPlay = true;
+    st.playlist = '';
+    v.removeAttribute('src');
+    v.load();
+    st.origin = t;
+    start(t, st.audioIndex);
+  });
+  v.addEventListener('ended', function () {
+    if (st.nextVideo && prefs.autoNext && !st.nextCanceled) playNext();
+    else if (!$('nextBtn').hidden) showUi(true);
+  });
 
   function showUi(stay) {
     stage.className = stage.className.replace(/ ?show-ui/, '') + ' show-ui';
@@ -228,7 +266,12 @@
     var size = b.getAttribute('data-size');
     var sid = b.getAttribute('data-sid');
     var aud = b.getAttribute('data-audio');
-    if (off != null) {
+    var pref = b.getAttribute('data-pref');
+    if (pref) {
+      prefs[pref] = !prefs[pref];
+      save('prefs', prefs);
+      renderPrefs();
+    } else if (off != null) {
       prefs.offset = Number(off) === 0 ? 0 : Math.round((prefs.offset + Number(off)) * 100) / 100;
       save('prefs', prefs);
       renderPrefs();
@@ -249,6 +292,8 @@
   });
   function renderPrefs() {
     $('offsetVal').textContent = (prefs.offset > 0 ? '+' : '') + prefs.offset.toFixed(2) + ' s';
+    $('autoSkipBtn').className = 'opt' + (prefs.autoSkip ? ' on' : '');
+    $('autoNextBtn').className = 'opt' + (prefs.autoNext ? ' on' : '');
   }
   function sizeSubs() {
     var h = stage.clientHeight || 400;
@@ -341,6 +386,7 @@
       $('barEnc').style.width = (Math.max(0, st.encodedEnd - st.origin) / st.duration * 100) + '%';
       $('time').textContent = fmt(t) + ' / ' + fmt(st.duration);
     }
+    updateExtras(t);
     if (!v.paused && Date.now() - lastSave > 5000) {
       lastSave = Date.now();
       save('pos:' + KEY, st.duration && t > st.duration - 90 ? 0 : Math.floor(t));
@@ -361,11 +407,124 @@
       var i = -1;
       m.videos.forEach(function (x, n) { if (x.id === s.videoId) i = n; });
       var next = i >= 0 ? m.videos[i + 1] : null;
+      st.show = m;
       if (!next) return;
+      st.nextVideo = next;
+      st.nextType = type;
       $('nextBtn').hidden = false;
-      $('nextBtn').onclick = function () { location.href = '/#s/' + type + '/' + encodeURIComponent(next.id); };
+      $('nextBtn').onclick = playNext;
+      $('nextImg').src = next.thumb || m.poster || '';
+      $('nextTitle').textContent = 'Epizoda ' + next.episode + (next.title ? ' · ' + next.title : '');
     }).catch(function () {});
   }
+
+  // ---------- preskoči uvod / sledeća epizoda ----------
+  var SKIP_LABEL = { op: 'Preskoči uvod', recap: 'Preskoči rezime' };
+  var NEXT_SECONDS = 10;
+
+  function updateExtras(t) {
+    var s = st.status;
+    if (!st.playlist || !st.duration || !s) return;
+    var skips = s.skips || [];
+
+    var cur = null;
+    skips.forEach(function (x) { if (SKIP_LABEL[x.type] && t >= x.start && t < x.end - 1) cur = x; });
+    if (cur && prefs.autoSkip && st.autoSkipped !== cur.type + cur.start && !v.paused) {
+      st.autoSkipped = cur.type + cur.start; // samo jednom — ako korisnik vrati nazad, ne skačemo opet
+      seekAbs(cur.end);
+      cur = null;
+    }
+    $('skipBtn').hidden = !cur;
+    if (cur) {
+      $('skipBtn').textContent = SKIP_LABEL[cur.type];
+      $('skipBtn').onclick = function (e) { e.stopPropagation(); st.autoSkipped = cur.type + cur.start; seekAbs(cur.end); };
+    }
+
+    if (!st.nextVideo) return;
+    // Odjavna špica iz poglavlja/AniSkip-a; bez nje poslednjih 25 s.
+    var ed = skips.filter(function (x) { return x.type === 'ed' && x.start > st.duration * 0.5; })[0];
+    var creditsAt = ed ? ed.start : st.duration - 25;
+    if (t >= creditsAt - 120 || st.duration - t < 180) prepareNext();
+    var showCard = t >= creditsAt && !st.nextCanceled;
+    if (showCard && $('nextCard').hidden) st.nextLeft = NEXT_SECONDS * 1000;
+    $('nextCard').hidden = !showCard;
+    if (!showCard) return;
+    if (prefs.autoNext) {
+      if (!v.paused) st.nextLeft -= 150; // odbrojavanje stoji dok je pauzirano
+      $('nextCount').textContent = ' (' + Math.max(0, Math.ceil(st.nextLeft / 1000)) + ')';
+      if (st.nextLeft <= 0) playNext();
+    } else {
+      $('nextCount').textContent = '';
+    }
+  }
+
+  /** Izvor za sledeću epizodu bira server (ista grupa izdanja, ⚡) i odmah ga priprema. */
+  function prepareNext() {
+    if (st.nextPrep || !st.nextVideo) return st.nextPrep;
+    st.nextPrep = api('/api/next?type=' + st.nextType + '&id=' + encodeURIComponent(st.nextVideo.id) +
+      '&prev=' + encodeURIComponent((st.status && st.status.label) || ''))
+      .then(function (d) { return d.key; })
+      .catch(function () { return ''; });
+    return st.nextPrep;
+  }
+
+  function playNext() {
+    if (st.switching || !st.nextVideo) return;
+    st.switching = true;
+    var next = st.nextVideo, type = st.nextType;
+    $('nextCard').hidden = true;
+    setWait('Sledeća epizoda…');
+    prepareNext().then(function (key) {
+      st.switching = false;
+      // Nema keširanog izvora → lista izvora za tu epizodu.
+      if (!key) { location.href = '/#s/' + type + '/' + encodeURIComponent(next.id); return; }
+      switchTo(key, next);
+    });
+  }
+
+  /**
+   * Prelazak na drugi video bez učitavanja nove stranice: iOS dozvoljava play() bez dodira
+   * samo na video elementu koji je korisnik već pokrenuo.
+   */
+  function switchTo(key, video) {
+    save('pos:' + KEY, 0);
+    if (st.show && video) rememberWatch(st.nextType, st.show, video);
+    KEY = key;
+    try { history.replaceState(null, '', '/watch/' + key); } catch (e) {}
+    st.playlist = '';
+    st.origin = 0;
+    st.duration = 0;
+    st.encodedEnd = 0;
+    st.audioIndex = -1;
+    st.status = null;
+    st.navReady = false;
+    st.resumeOffered = false;
+    st.nextVideo = null;
+    st.nextPrep = null;
+    st.nextCanceled = false;
+    st.autoSkipped = null;
+    st.wantPlay = true;
+    $('nextBtn').hidden = true;
+    $('skipBtn').hidden = true;
+    subs.list = [];
+    subs.picked = false;
+    selectSub('');
+    v.removeAttribute('src');
+    v.load();
+    start(0, -1);
+  }
+
+  /** Isto što i app.js: „Nastavi gledanje” na početnoj i oznaka poslednje epizode. */
+  function rememberWatch(type, m, vid) {
+    var entry = { showId: m.id, type: type, name: m.name, poster: m.poster, videoId: vid.id, epShort: 'Ep ' + vid.episode, epLabel: 'Epizoda ' + vid.episode };
+    save('last:' + m.id, { videoId: vid.id });
+    var recent = (load('recent') || []).filter(function (r) { return r.showId !== m.id; });
+    recent.unshift(entry);
+    save('recent', recent.slice(0, 12));
+  }
+
+  $('nextPlay').onclick = function (e) { e.stopPropagation(); playNext(); };
+  $('nextCancel').onclick = function (e) { e.stopPropagation(); st.nextCanceled = true; $('nextCard').hidden = true; };
   setInterval(setupNav, 2000);
 
   renderPrefs();

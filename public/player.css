@@ -55,3 +55,21 @@ body.fs { overflow: hidden; }
 .info { padding-top: 14px; padding-bottom: 30px; }
 .small { font-size: 13px; margin-top: 4px; }
 [hidden] { display: none !important; }
+
+/* Preskoči uvod / sledeća epizoda (Netflix stil). */
+.skip-btn { position: absolute; right: 16px; bottom: 26px; z-index: 4; padding: 12px 20px; border-radius: 10px; font-weight: 700; font-size: 16px;
+  background: rgba(20, 22, 28, 0.88); border: 1px solid rgba(255,255,255,0.5); color: #fff; -webkit-transition: bottom 0.2s; transition: bottom 0.2s; }
+.show-ui .skip-btn { bottom: 100px; }
+.next-card { position: absolute; right: 16px; bottom: 26px; z-index: 4; display: flex; align-items: center; width: 400px; max-width: calc(100% - 32px);
+  padding: 10px; border-radius: 14px; background: rgba(20, 22, 28, 0.94); border: 1px solid #333; box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+  -webkit-transition: bottom 0.2s; transition: bottom 0.2s; }
+.show-ui .next-card { bottom: 100px; }
+.next-thumb { width: 128px; height: 72px; flex: none; border-radius: 8px; overflow: hidden; background: #000; margin-right: 12px; }
+.next-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.next-info { flex: 1; min-width: 0; }
+.next-kicker { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.next-title { font-weight: 600; margin: 2px 0 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.next-actions { display: flex; }
+.next-actions > * { margin-right: 6px; }
+.next-play { height: 44px; padding: 0 16px; border-radius: 10px; background: var(--accent); color: var(--accent-ink); font-weight: 700; font-size: 16px; }
+.next-play span { margin-left: 6px; font-variant-numeric: tabular-nums; }

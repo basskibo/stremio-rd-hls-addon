@@ -17,6 +17,18 @@
   <div id="wait" class="wait"><span class="spinner"></span><span id="waitText">Pripremam…</span></div>
   <button id="bigPlay" class="big-play" hidden>▶</button>
   <div id="resume" class="resume" hidden></div>
+  <button id="skipBtn" class="skip-btn" hidden>Preskoči uvod</button>
+  <div id="nextCard" class="next-card" hidden>
+    <div class="next-thumb"><img id="nextImg" alt="" referrerpolicy="no-referrer"></div>
+    <div class="next-info">
+      <div class="next-kicker">Sledeća epizoda</div>
+      <div id="nextTitle" class="next-title"></div>
+      <div class="next-actions">
+        <button id="nextPlay" class="next-play">▶ Pusti<span id="nextCount"></span></button>
+        <button id="nextCancel" class="ui-btn wide">Otkaži</button>
+      </div>
+    </div>
+  </div>
 
   <div class="ui-top">
     <a id="backBtn" class="ui-btn" href="/">←</a>
@@ -57,6 +69,11 @@
     <div class="panel-sec">
       <div class="panel-label">Veličina titla</div>
       <div class="seg"><button data-size="-1">A−</button><button data-size="1">A+</button></div>
+    </div>
+    <div class="panel-sec">
+      <div class="panel-label">Automatski</div>
+      <button class="opt" id="autoSkipBtn" data-pref="autoSkip">Preskoči uvod i rezime</button>
+      <button class="opt" id="autoNextBtn" data-pref="autoNext">Pusti sledeću epizodu</button>
     </div>
     <div class="panel-sec" id="audioSec" hidden>
       <div class="panel-label">Zvuk</div>

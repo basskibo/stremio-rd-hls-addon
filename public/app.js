@@ -318,30 +318,109 @@
       if (v && v.title) html += '<div class="muted">' + esc(v.title) + '</div>';
       if (metaIfMovie) html += '<div style="margin-top:12px">' + favButton(metaIfMovie) + '</div>';
       html += '<div class="muted" style="margin-top:10px;font-size:14px">⚡ = već je na Real-Debridu (kreće odmah) · samo fajlovi do ' + data.maxSizeGb + ' GB' +
-        (data.tooBig ? ' (' + data.tooBig + ' većih sakriveno)' : '') + '</div>';
+        (data.tooBig ? ' (' + data.tooBig + ' većih sakriveno)' : '') +
+        (data.hevcHidden ? ' · ' + data.hevcHidden + ' HEVC/x265 sakriveno' : '') + '</div>';
       if (!data.sources.length) {
         html += '<div class="msg">Nema izvora do ' + data.maxSizeGb + ' GB.</div>';
       } else {
+        html += '<div class="muted" style="margin:8px 0 0;font-size:13px">SUB = japanski zvuk + titl · DUB = engleski zvuk · DUAL = oba zvuka. ' +
+          '<b>✓</b> = provereno u samom fajlu, ostalo je procena po nazivu.</div>';
         html += '<div class="sources">' + data.sources.map(function (s) {
           return '<a class="src" href="/watch/' + s.key + '" data-key="' + s.key + '">' +
             '<div class="head">' + (s.cached ? '<span class="badge good">⚡ RD</span>' : '<span class="badge">⏳ nije keširano</span>') +
             (s.quality ? '<span class="badge">' + esc(s.quality) + '</span>' : '') +
             (s.size ? '<span class="badge">' + esc(s.size) + '</span>' : '') +
-            (s.subsHint > 0 ? '<span class="badge accent">verovatno EN titl</span>' : '') +
-            (s.h264 ? '<span class="badge">H.264 · bez konverzije</span>' : '') +
-            (s.subsHint < 0 ? '<span class="badge warn">verovatno ruski</span>' : '') +
-            (s.langs ? '<span class="muted" style="font-size:13px">' + esc(s.langs) + '</span>' : '') + '</div>' +
+            (s.h264 ? '<span class="badge">H.264 · bez konverzije</span>' : '') + '</div>' +
+            '<div class="lang" id="lang-' + s.key + '">' + langHtml(s, s.tracks) + '</div>' +
             '<div class="rel">' + esc(s.release) + '</div>' +
-            (s.file && s.file !== s.release ? '<div class="file">' + esc(s.file) + '</div>' : '') + '</a>';
+            (s.file && s.file !== s.release ? '<div class="file">' + esc(s.file) + '</div>' : '') +
+            (s.langs ? '<div class="file">' + esc(s.langs) + '</div>' : '') + '</a>';
         }).join('') + '</div>';
       }
       html += '</div>';
       view.innerHTML = html;
       if (metaIfMovie) bindFav(metaIfMovie);
-      view.querySelector('.sources') && view.querySelector('.sources').addEventListener('click', function () {
-        if (m) rememberWatch(type, m, v);
-      });
+      var list = view.querySelector('.sources');
+      if (list) {
+        list.addEventListener('click', function () {
+          if (m) rememberWatch(type, m, v);
+        });
+        // Dodir na izvor odmah pokreće RD link + ffprobe, pre nego što se plejer učita.
+        var prepared = {};
+        var prep = function (e) {
+          var a = e.target.closest ? e.target.closest('.src') : null;
+          var k = a && a.getAttribute('data-key');
+          if (!k || prepared[k]) return;
+          prepared[k] = 1;
+          fetch('/api/prepare/' + k).catch(function () {});
+        };
+        list.addEventListener('touchstart', prep, { passive: true });
+        list.addEventListener('mousedown', prep);
+      }
+      watchTracks(data, location.hash);
     }).catch(fail);
+  }
+
+  var AUDIO = {
+    sub: ['SUB · japanski zvuk', 'l-good'],
+    dual: ['DUAL · japanski + engleski zvuk', 'l-blue'],
+    dub: ['DUB · engleski zvuk', 'l-orange'],
+    multi: ['MULTI · zvuk na više jezika', 'l-blue'],
+    ru: ['ruska sinhronizacija', 'l-bad'],
+    raw: ['RAW · japanski zvuk', 'l-orange'],
+  };
+  var SUBS = {
+    en: ['EN titl', 'l-good'],
+    multi: ['titlovi na više jezika', 'l-good'],
+    burned: ['titl upečen u sliku', 'l-orange'],
+    enimg: ['EN titl (slika — upeče se u video)', 'l-orange'],
+    fr: ['FR titl (bez EN)', 'l-bad'],
+    ru: ['ruski titl', 'l-bad'],
+    none: ['bez titla', 'l-bad'],
+    other: ['titl, ali ne EN', 'l-bad'],
+  };
+  function chip(def, fallback) {
+    def = def || [fallback, 'l-unknown'];
+    return '<span class="lchip ' + def[1] + '">' + esc(def[0]) + '</span>';
+  }
+  function langHtml(s, tr) {
+    if (tr && !tr.error) {
+      return '<span class="lchip l-check">✓</span>' + chip(AUDIO[tr.audioKind], 'zvuk') + chip(SUBS[tr.subsKind], 'titl') +
+        '<div class="exact">🔊 ' + esc(tr.audio.join(' + ') || '?') + ' &nbsp;·&nbsp; 💬 ' + esc(tr.subs.join(', ') || 'nema titla') +
+        (tr.video ? ' &nbsp;·&nbsp; ' + esc(tr.video) + (tr.copy ? ' (bez konverzije)' : ' (konverzija)') : '') + '</div>';
+    }
+    return chip(AUDIO[s.audioKind], 'zvuk: ?') + chip(SUBS[s.subsKind], 'titl: ?') +
+      (tr && tr.error ? '<div class="exact err">' + esc(tr.error) + '</div>'
+        : (checkingKeys[s.key] ? '<span class="checking"><span class="spinner tiny"></span>proveravam fajl…</span>' : ''));
+  }
+
+  // Server u pozadini čita prve izvore (ffprobe); kad završi, oznaka postaje tačna (✓).
+  var checkingKeys = {};
+  function watchTracks(data, hash) {
+    var keys = data.checking || [];
+    checkingKeys = {};
+    keys.forEach(function (k) { checkingKeys[k] = 1; });
+    keys.forEach(function (k) {
+      var s = data.sources.filter(function (x) { return x.key === k; })[0];
+      var el = document.getElementById('lang-' + k);
+      if (s && el) el.innerHTML = langHtml(s, null);
+    });
+    var tries = 0;
+    function tick() {
+      if (location.hash !== hash || !keys.length || tries++ > 30) return;
+      api('/api/tracks?keys=' + keys.join(',')).then(function (res) {
+        keys = keys.filter(function (k) {
+          if (!res[k]) return true;
+          delete checkingKeys[k];
+          var s = data.sources.filter(function (x) { return x.key === k; })[0];
+          var el = document.getElementById('lang-' + k);
+          if (s && el) el.innerHTML = langHtml(s, res[k]);
+          return false;
+        });
+        setTimeout(tick, 1500);
+      }).catch(function () { setTimeout(tick, 3000); });
+    }
+    setTimeout(tick, 1200);
   }
 
   function rememberWatch(type, m, v) {
